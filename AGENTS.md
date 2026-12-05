@@ -68,6 +68,8 @@ This project is indexed by GitNexus as **s2s** (1337 symbols, 3484 relationships
   settings as a side effect of publication.
 - Workflow dispatch `target=gateway` updates only gateway image tags (including
   `latest` on main); it leaves sidecar images and published bundles untouched.
+- `s2s-vulkan/docker/Dockerfile.controller` compiles the complete controller Go
+  package. Verify the image build when adding source files to the controller.
 - Verify `cargo test --release --locked`, `go test ./...` in `controller/`,
   `python -m unittest discover -s tests -p test_speech_resources.py`, and real
   offline Phonon sidecar/gateway synthesis plus Granite CPU transcription.

@@ -176,7 +176,7 @@ jobs:
           sbom: true
 
       - name: Fetch verified Phonon release resources
-        if: github.event_name != 'pull_request' && inputs.target != 'gateway' && github.ref_name != 'v0.2.20-speech-lab'
+        if: github.event_name != 'pull_request' && inputs.target != 'gateway' && github.ref_name != 'v0.2.21-speech-lab'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -215,7 +215,7 @@ jobs:
             docker buildx build --platform linux/amd64 --provenance=true --sbom=false --push \
               -t "ghcr.io/$owner/$repository:$TAG" -f "$dockerfile" "$@" s2s-vulkan
           }
-          if [[ "$GITHUB_REF_NAME" == "v0.2.20-speech-lab" ]]; then
+          if [[ "$GITHUB_REF_NAME" == "v0.2.21-speech-lab" ]]; then
             build s2s-speech-lab-controller s2s-vulkan/docker/Dockerfile.controller
             previous_bundle=v0.2.19-speech-lab
             previous_checksum=9570e1353dcf6c0485a7b301f2439d1a0c94307132b01a6b1b45c4ff2fb11003
