@@ -63,8 +63,9 @@ This project is indexed by GitNexus as **s2s** (1337 symbols, 3484 relationships
   Runtime image keys must also be recognized by AuraGo's managed-bundle adapter.
 - `.github/workflows/ghcr.yml` owns GHCR and signed bundle-v2 publication. Stage
   checked Phonon archives in a draft release; publish only after uploading the
-  checksum and raw Ed25519 signature. Never change live stack/chat settings as
-  a side effect of publication.
+  checksum and raw Ed25519 signature. Scoped releases preserve unchanged
+  image digests from the verified prior bundle. Never change live stack/chat
+  settings as a side effect of publication.
 - Workflow dispatch `target=gateway` updates only gateway image tags (including
   `latest` on main); it leaves sidecar images and published bundles untouched.
 - Verify `cargo test --release --locked`, `go test ./...` in `controller/`,
