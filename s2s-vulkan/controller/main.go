@@ -34,8 +34,9 @@ var safeID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
 var immutableImage = regexp.MustCompile(`^[^\s@]+@sha256:[a-f0-9]{64}$`)
 
 type bundlePolicy struct {
-	BundleVersion string          `json:"bundle_version"`
-	Runtimes      []runtimePolicy `json:"runtimes"`
+	BundleVersion string            `json:"bundle_version"`
+	Runtimes      []runtimePolicy   `json:"runtimes"`
+	GPUWorkers    map[string]string `json:"gpu_workers,omitempty"`
 }
 
 type runtimePolicy struct {
@@ -96,6 +97,9 @@ type dockerInspect struct {
 	State struct {
 		Running bool `json:"Running"`
 	} `json:"State"`
+	NetworkSettings struct {
+		Networks map[string]json.RawMessage `json:"Networks"`
+	} `json:"NetworkSettings"`
 }
 
 func main() {
@@ -274,6 +278,8 @@ func (c *controller) routes() http.Handler {
 	mux.HandleFunc("GET /containers/json", c.auth(c.listContainers))
 	mux.HandleFunc("POST /containers/{container}/start", c.auth(c.startContainer))
 	mux.HandleFunc("POST /containers/{container}/stop", c.auth(c.stopContainer))
+	mux.HandleFunc("GET /gpu-workers/{stage}", c.auth(c.gpuWorker))
+	mux.HandleFunc("POST /gpu-workers/{stage}/{action}", c.auth(c.gpuWorker))
 	mux.HandleFunc("POST /s2s/modules/{variant}/install", c.auth(c.installModule))
 	mux.HandleFunc("GET /s2s/modules/{variant}", c.auth(c.getModule))
 	mux.HandleFunc("DELETE /s2s/modules/{variant}", c.auth(c.deleteModule))

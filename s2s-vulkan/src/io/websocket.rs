@@ -5,10 +5,12 @@ use crate::benchmark::{BenchmarkRating, BenchmarkRequest, BenchmarkService};
 use crate::config::Config;
 use crate::gateway::{GatewaySpeechRequest, GatewayVoiceNotActive};
 use crate::gpu::GpuReport;
-use crate::lab::{ActivateStackRequest, LabController, ModuleInstallRequest};
+use crate::lab::{
+    ActivateStackRequest, GPUReservationRequest, LabController, ModuleInstallRequest,
+};
 use crate::messages::{Control, PipelineEvent, QueueItem};
 use crate::pipeline::{spawn_pipeline_shared, PipelineHandles};
-use crate::registry::{BackendCatalog, HardwareProfile};
+use crate::registry::{BackendCatalog, BackendStage, HardwareProfile};
 use crate::runtime::{self, SharedRuntime, StackSelection, StackStatus};
 use anyhow::{Context, Result};
 use axum::body::Body;
@@ -66,6 +68,10 @@ pub async fn run_websocket_server(cfg: Config, gpu_report: GpuReport) -> Result<
         .route("/api/v1/catalog", get(get_catalog))
         .route("/api/v1/capability", get(get_capability))
         .route("/api/v1/suggestions", get(get_suggestions))
+        .route(
+            "/api/v1/aurago-gpu-reservation",
+            post(aurago_gpu_reservation),
+        )
         .route("/api/v1/stack", get(get_stack).put(put_stack))
         .route(
             "/api/v1/models/{backend_id}/download",
@@ -160,6 +166,14 @@ async fn get_ready(State(state): State<AppState>) -> Response {
         serde_json::to_value(ready).unwrap_or_else(|_| serde_json::json!({"ready": false}));
     if let Some(object) = value.as_object_mut() {
         object.insert(
+            "asr_on_demand".into(),
+            state.lab.gpu_on_demand(BackendStage::Asr).await.into(),
+        );
+        object.insert(
+            "tts_on_demand".into(),
+            state.lab.gpu_on_demand(BackendStage::Tts).await.into(),
+        );
+        object.insert(
             "contract_version".into(),
             SPEECH_LAB_CONTRACT_VERSION.into(),
         );
@@ -171,6 +185,48 @@ async fn get_ready(State(state): State<AppState>) -> Response {
         );
     }
     (status, Json(value)).into_response()
+}
+
+async fn aurago_gpu_reservation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<GPUReservationRequest>,
+) -> Response {
+    let Ok(token) = std::env::var("AURAGO_SPEECHLAB_GPU_TOKEN") else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or_default();
+    if token.len() < 32
+        || token.len() != supplied.len()
+        || token
+            .bytes()
+            .zip(supplied.bytes())
+            .fold(0, |diff, (a, b)| diff | (a ^ b))
+            != 0
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Complete an already-authorized stop even if the request stream closes.
+    match tokio::spawn(async move { state.lab.gpu_reservation_command(request).await }).await {
+        Ok(Ok(result)) => Json(serde_json::json!({"state": result})).into_response(),
+        _ => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"error":"speech_lab_gpu_control_failed"})),
+        )
+            .into_response(),
+    }
+}
+
+fn gpu_request_busy() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({"code":"speech_lab_gpu_busy"})),
+    )
+        .into_response()
 }
 
 fn readiness_http_status(ready: bool) -> StatusCode {
@@ -219,6 +275,10 @@ async fn post_gateway_transcribe(State(state): State<AppState>, req: Request) ->
     };
     let language = language_form.or(language_header);
 
+    let Ok(_usage) = state.lab.gpu_model_use(&[BackendStage::Asr]).await else {
+        return gpu_request_busy();
+    };
+
     match state.lab.gateway_transcribe(wav, language.as_deref()).await {
         Ok(result) => Json(result).into_response(),
         Err(error) => (
@@ -240,6 +300,9 @@ async fn post_gateway_speech(
         )
             .into_response();
     }
+    let Ok(_usage) = state.lab.gpu_model_use(&[BackendStage::Tts]).await else {
+        return gpu_request_busy();
+    };
     match state.lab.gateway_speech(request).await {
         Ok(audio) => {
             let mut response = Response::new(Body::from(audio.bytes));
@@ -673,6 +736,9 @@ async fn put_stack(
     State(state): State<AppState>,
     Json(request): Json<ActivateStackRequest>,
 ) -> Response {
+    let Ok(_usage) = state.lab.gpu_stack_use().await else {
+        return gpu_request_busy();
+    };
     let result = state.lab.activate(request).await;
     let status = stack_http_status(result.ok);
     (status, Json(result)).into_response()
@@ -690,7 +756,15 @@ async fn post_benchmark(
     State(state): State<AppState>,
     Json(request): Json<BenchmarkRequest>,
 ) -> Response {
-    match state.benchmarks.start(request).await {
+    let stage = match request.kind.trim().to_ascii_lowercase().as_str() {
+        "asr" => BackendStage::Asr,
+        "llm" => BackendStage::Llm,
+        _ => BackendStage::Tts,
+    };
+    let Ok(gpu_usage) = state.lab.gpu_model_use(&[stage]).await else {
+        return gpu_request_busy();
+    };
+    match state.benchmarks.start(request, gpu_usage).await {
         Ok(run) => (StatusCode::ACCEPTED, Json(run)).into_response(),
         Err(error) => (
             StatusCode::BAD_REQUEST,
@@ -782,8 +856,20 @@ struct ClientMsg {
     stack: StackSelection,
 }
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
+async fn handle_socket(mut socket: WebSocket, state: AppState) {
     info!("WebSocket client connected");
+    let Ok(_usage) = state
+        .lab
+        .gpu_model_use(&[BackendStage::Asr, BackendStage::Tts, BackendStage::Llm])
+        .await
+    else {
+        let _ = socket
+            .send(Message::Text(
+                r#"{"type":"error","code":"speech_lab_gpu_busy"}"#.into(),
+            ))
+            .await;
+        return;
+    };
     // Session lifecycle: cancel idle unload and warm parked models if needed.
     state.lab.session_connected().await;
 
@@ -891,6 +977,13 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 };
                 let message_type = client_message.r#type.to_ascii_lowercase();
                 if message_type == "set_stack" || message_type == "stack" {
+                    let Ok(_transition) = state.lab.gpu_stack_use().await else {
+                        let mut status = runtime_status(&state.runtime).await;
+                        status.ok = false;
+                        status.message = "speech_lab_gpu_busy".into();
+                        send_stack_event(&sink, status, "stack").await;
+                        continue;
+                    };
                     let request = ActivateStackRequest {
                         asr_id: client_message.stack.asr.take(),
                         tts_id: client_message.stack.tts.take(),

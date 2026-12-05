@@ -103,7 +103,11 @@ impl BenchmarkService {
         })
     }
 
-    pub async fn start(&self, mut request: BenchmarkRequest) -> Result<BenchmarkAccepted> {
+    pub async fn start(
+        &self,
+        mut request: BenchmarkRequest,
+        gpu_usage: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) -> Result<BenchmarkAccepted> {
         request.kind = request.kind.trim().to_ascii_lowercase();
         if !matches!(request.kind.as_str(), "tts" | "asr" | "llm") {
             return Err(anyhow!(
@@ -146,6 +150,7 @@ impl BenchmarkService {
         let service = self.clone();
         let run_id = id.clone();
         tokio::spawn(async move {
+            let _gpu_usage = gpu_usage;
             let result = match request.kind.as_str() {
                 "asr" => service.run_asr(&run_id, request).await,
                 "llm" => service.run_llm(request).await,

@@ -26,6 +26,20 @@ changes the active stack or the chat-output switch.
 | s2s orchestrator (`--mode lab`) | Catalog, suggestions, readiness, stack switch, and fixed ASR/TTS gateway |
 | s2s sidecars | Active ASR / TTS backends only |
 
+## Managed GPU reservations
+
+A managed gateway with `AURAGO_SPEECHLAB_GPU_TOKEN` accepts authenticated
+`POST /api/v1/aurago-gpu-reservation` commands. AuraGo holds a reservation during
+SVG conversion and requests parking by model stage. The gateway guards active
+HTTP inference and WebSocket sessions, then parks only confirmed idle GPU workers.
+For bundled workers, the controller authorizes an exact role, image, installed
+bundle identity and network from the verified deployment policy.
+
+The reservation expires after eleven minutes if AuraGo disappears. Releasing it
+allows the next speech request to start parked workers. `/ready` reports demand
+start capability with `asr_on_demand` and `tts_on_demand` while keeping the live
+health flags accurate. Browser Lab retains its normal authenticated interface.
+
 ## API surface
 
 | Method | Path | Purpose |

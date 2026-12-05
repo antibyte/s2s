@@ -27,6 +27,9 @@ use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+mod gpu_reservation;
+pub(crate) use gpu_reservation::GPUReservationRequest;
+
 /// Seconds after the last WebSocket client disconnects before managed ASR/TTS/LLM
 /// containers (and optional host processes via host agent) are stopped to free
 /// VRAM/RAM. Override with `S2S_LAB_IDLE_UNLOAD_SECS` (`0` disables).
@@ -366,6 +369,14 @@ pub trait ContainerControl: Send + Sync {
     async fn start(&self, container: &str) -> Result<()>;
     async fn stop(&self, container: &str, timeout: Duration) -> Result<()>;
     async fn running(&self, container: &str) -> Result<bool>;
+
+    async fn bundled_gpu_running(&self, _stage: BackendStage) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn bundled_gpu_action(&self, _stage: BackendStage, _action: &str) -> Result<()> {
+        Err(anyhow!("bundled GPU worker control is unavailable"))
+    }
     /// Running containers with `s2s.lab.managed=true` and stage asr|tts|llm.
     async fn list_managed_running(&self) -> Result<Vec<String>> {
         Ok(Vec::new())
@@ -539,6 +550,33 @@ impl ContainerControl for DockerProxyControl {
             Err(error) => return Err(error),
         };
         Ok(value["State"]["Running"].as_bool().unwrap_or(false))
+    }
+
+    async fn bundled_gpu_running(&self, stage: BackendStage) -> Result<bool> {
+        let url = format!(
+            "{}/gpu-workers/{}",
+            self.base_url,
+            gpu_reservation::stage_name(stage)
+        );
+        let response = self.request(reqwest::Method::GET, &url).send().await?;
+        if response.status().as_u16() == 404 {
+            return Ok(false);
+        }
+        let info: serde_json::Value = response.error_for_status()?.json().await?;
+        Ok(info["running"].as_bool().unwrap_or(false))
+    }
+
+    async fn bundled_gpu_action(&self, stage: BackendStage, action: &str) -> Result<()> {
+        let url = format!(
+            "{}/gpu-workers/{}/{action}",
+            self.base_url,
+            gpu_reservation::stage_name(stage)
+        );
+        let response = self.request(reqwest::Method::POST, &url).send().await?;
+        if response.status().as_u16() != 304 {
+            response.error_for_status()?;
+        }
+        Ok(())
     }
 
     async fn list_managed_running(&self) -> Result<Vec<String>> {
@@ -733,6 +771,7 @@ pub struct LabController {
     /// Live PCM WebSocket sessions (voice lab clients).
     session_count: Arc<AtomicUsize>,
     idle_unload: Arc<Mutex<IdleUnloadState>>,
+    gpu_reservation: Arc<gpu_reservation::GPUReservation>,
 }
 
 impl LabController {
@@ -788,6 +827,7 @@ impl LabController {
             events,
             session_count: Arc::new(AtomicUsize::new(0)),
             idle_unload: Arc::new(Mutex::new(IdleUnloadState::default())),
+            gpu_reservation: Arc::new(gpu_reservation::GPUReservation::default()),
         })
     }
 
@@ -1074,6 +1114,12 @@ impl LabController {
     }
 
     async fn unload_idle_models(&self) -> Result<()> {
+        let Ok(_gpu_idle) = self.gpu_reservation.use_lock.try_write() else {
+            return Ok(());
+        };
+        if self.gpu_reservation.held().await {
+            return Ok(());
+        }
         if self.session_count.load(Ordering::SeqCst) > 0 {
             return Ok(());
         }
@@ -4226,10 +4272,20 @@ impl LabController {
         let mut using_fallback = false;
 
         loop {
+            let usage = self.gpu_reservation.use_lock.try_read();
+            if usage.is_err()
+                || self.gpu_reservation.held().await
+                || self.gpu_on_demand(BackendStage::Llm).await
+            {
+                drop(usage);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                continue;
+            }
             if self.desired_llm.read().await.as_str() != "external-openai" {
                 failures = 0;
                 successes = 0;
                 using_fallback = false;
+                drop(usage);
                 tokio::time::sleep(Duration::from_secs(15)).await;
                 continue;
             }
@@ -4302,6 +4358,7 @@ impl LabController {
                     }
                 }
             }
+            drop(usage);
             tokio::time::sleep(Duration::from_secs(15)).await;
         }
     }
@@ -5700,6 +5757,73 @@ mod tests {
             Some("request-token")
         );
         std::env::remove_var("HF_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn gpu_pressure_parks_only_idle_work_and_resumes_on_demand() {
+        let mut catalog = switch_catalog();
+        let backend = catalog
+            .backends
+            .iter_mut()
+            .find(|backend| backend.id == "asr-a")
+            .unwrap();
+        let variant = &mut backend.variants[0];
+        variant.accelerator = "vulkan".into();
+        let active = ActiveBackend {
+            backend_id: backend.id.clone(),
+            variant_id: variant.id.clone(),
+            accelerator: variant.accelerator.clone(),
+            endpoint: String::new(),
+            container: variant.container.clone(),
+        };
+        let control = Arc::new(FakeControl::default());
+        control
+            .running
+            .lock()
+            .await
+            .insert(active.container.clone());
+        let lab = LabController::with_control(
+            catalog,
+            cpu_hardware(),
+            runtime::runtime_from(test_config()),
+            control.clone(),
+            true,
+        )
+        .unwrap();
+        lab.state.write().await.asr = Some(active.clone());
+        let id = "a".repeat(43);
+        let command = |action| {
+            serde_json::from_value(
+                serde_json::json!({"action": action, "lease": id, "stage": "asr"}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            lab.gpu_reservation_command(command("hold")).await.unwrap(),
+            "held"
+        );
+        let usage = lab.gpu_model_use(&[BackendStage::Asr]).await.unwrap();
+        assert_eq!(
+            lab.gpu_reservation_command(command("park")).await.unwrap(),
+            "busy"
+        );
+        drop(usage);
+        assert_eq!(
+            lab.gpu_reservation_command(command("park")).await.unwrap(),
+            "parked"
+        );
+        assert!(lab.gpu_on_demand(BackendStage::Asr).await);
+        assert!(!control.running.lock().await.contains(&active.container));
+        assert_eq!(
+            lab.gpu_reservation_command(command("release"))
+                .await
+                .unwrap(),
+            "released"
+        );
+        assert!(!control.running.lock().await.contains(&active.container));
+        let _usage = lab.gpu_model_use(&[BackendStage::Asr]).await.unwrap();
+        assert!(control.running.lock().await.contains(&active.container));
+        assert!(!lab.gpu_on_demand(BackendStage::Asr).await);
     }
 
     #[tokio::test]
