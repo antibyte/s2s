@@ -4749,6 +4749,7 @@ mod tests {
         actions: Mutex<Vec<String>>,
         fail_start: Mutex<HashSet<String>>,
         missing_variants: Mutex<HashSet<String>>,
+        provisioned_image: String,
     }
 
     #[async_trait]
@@ -4758,8 +4759,11 @@ mod tests {
             _container: &str,
             _stage: BackendStage,
             _backend_id: &str,
-            _image: &str,
+            image: &str,
         ) -> Result<()> {
+            if !self.provisioned_image.is_empty() && image != self.provisioned_image {
+                return Err(anyhow!("expected the controller's provisioned image"));
+            }
             Ok(())
         }
 
@@ -4794,6 +4798,7 @@ mod tests {
                     "ready"
                 }
                 .into(),
+                image: self.provisioned_image.clone(),
                 ..RuntimeProvisionStatus::default()
             })
         }
@@ -5776,7 +5781,10 @@ mod tests {
             endpoint: String::new(),
             container: variant.container.clone(),
         };
-        let control = Arc::new(FakeControl::default());
+        let control = Arc::new(FakeControl {
+            provisioned_image: format!("ghcr.io/test/asr@sha256:{}", "a".repeat(64)),
+            ..FakeControl::default()
+        });
         control
             .running
             .lock()

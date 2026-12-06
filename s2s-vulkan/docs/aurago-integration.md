@@ -34,6 +34,8 @@ SVG conversion and requests parking by model stage. The gateway guards active
 HTTP inference and WebSocket sessions, then parks only confirmed idle GPU workers.
 For bundled workers, the controller authorizes an exact role, image, installed
 bundle identity and network from the verified deployment policy.
+For modules, parking and restarting use the controller's provisioned image
+when validating the active container, as regular stack activation does.
 
 The reservation expires after eleven minutes if AuraGo disappears. Releasing it
 allows the next speech request to start parked workers. `/ready` reports demand

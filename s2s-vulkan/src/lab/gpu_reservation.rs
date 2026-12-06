@@ -1,4 +1,4 @@
-use super::{ActiveBackend, BackendStage, LabController, TransitionPhase};
+use super::{provisioned_image, ActiveBackend, BackendStage, LabController, TransitionPhase};
 use anyhow::{anyhow, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -183,8 +183,14 @@ impl LabController {
             {
                 return Ok("skipped");
             }
+            let runtime = self.control.runtime_status(&variant.id).await?;
             self.control
-                .validate(&active.container, stage, &active.backend_id, &variant.image)
+                .validate(
+                    &active.container,
+                    stage,
+                    &active.backend_id,
+                    provisioned_image(&runtime, &variant.image),
+                )
                 .await?;
         }
         state.parked.insert(
@@ -300,8 +306,14 @@ impl LabController {
                 self.control.bundled_gpu_action(stage, "start").await?;
             }
         } else {
+            let runtime = self.control.runtime_status(&variant.id).await?;
             self.control
-                .validate(&active.container, stage, &active.backend_id, &variant.image)
+                .validate(
+                    &active.container,
+                    stage,
+                    &active.backend_id,
+                    provisioned_image(&runtime, &variant.image),
+                )
                 .await?;
             if !self.control.running(&active.container).await? {
                 self.control.start(&active.container).await?;
